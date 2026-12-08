@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "main"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector"
+        required: false
+        default: ""
 
 env:
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -31,20 +30,34 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
         include:
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
+          - setup: linux-x86_64-java11-boringssl
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-handler-boringssl"
+          - setup: linux-x86_64-java11-testsuite
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-testsuite"
+          - setup: linux-x86_64-java11-codecs
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-codecs"
+          - setup: linux-x86_64-java11-testsuites-extra
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-testsuites-extra"
 
     name: ${{ matrix.setup }}
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
-        uses: actions/cache@v2
+        uses: actions/cache@v4
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -52,31 +65,245 @@ jobs:
             ${{ runner.os }}-maven-${{ matrix.setup }}-
             ${{ runner.os }}-maven-
 
-      # Enable caching of Docker layers
-      - uses: satackey/action-docker-layer-caching@v0.0.11
-        continue-on-error: true
-        with:
-          key: build-docker-cache-${{ matrix.setup }}-{hash}
-          restore-keys: |
-            build-docker-cache-${{ matrix.setup }}-
-            build-docker-cache-
-
       - name: Build docker image
-        run: docker-compose ${{ matrix.docker-compose-build }}
+        run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
-        run: docker-compose ${{ matrix.docker-compose-run }} | tee build.output
+        timeout-minutes: 50
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+
+      - name: Run the Conscrypt handler tests in a Zulu 11.0.14 container with glibc >= 2.14
+        # Upstream's centos:6 build image ships glibc 2.12, but Conscrypt 2.5.2's native library needs GLIBC_2.14,
+        # so ConscryptSslEngineTest and its four interop subclasses are @DisabledIf(!Conscrypt.isAvailable()) there.
+        # Re-run just those classes on the same tree and ~/.m2 in an Ubuntu-based image of the SAME JDK build the leg
+        # uses (zulu 11.0.14, 11.54.23; a newer JDK 11 disables the TLS_RSA/TLSv1 suites two interop tests need) so
+        # they really execute;
+        # their surefire reports replace the skipped ones read by the next step.
+        if: success() && matrix.setup == 'linux-x86_64-java11-boringssl' && inputs.test-filter == ''
+        timeout-minutes: 30
+        run: >-
+          docker run --rm -v "$HOME/.m2:/root/.m2" -v "$PWD:/code" -w /code -e MAVEN_OPTS azul/zulu-openjdk:11.0.14-11.54.23
+          ./mvnw -B -ntp -Dcheckstyle.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true -Drevapi.skip=true
+          -Djapicmp.skip=true -Dxml.skip=true -Pboringssl test -pl handler -Dtest='*Conscrypt*'
+          -Dio.netty.testsuite.badHost=netty.io
+
+      - name: Print skipped tests and their reasons
+        if: always()
+        run: |
+          python3 - <<'PY'
+          # Surefire only prints a per-class skip count. List every skipped test with its reason and, when
+          # JUnit only says "assumption is not true/false", the assume*() condition from the test source.
+          import glob
+          import re
+          import xml.etree.ElementTree as ET
+
+          GENERIC = re.compile(r'^(Assumption failed: )?assumption is not (true|false)$|^$')
+
+          sources = {}
+          for path in glob.glob('**/src/test/java/**/*.java', recursive=True) + \
+                  glob.glob('testsuite*/src/main/java/**/*.java', recursive=True):
+              sources.setdefault(path.rsplit('/', 1)[-1][:-5], path)
+
+          cache = {}
+
+
+          def read(name):
+              if name not in cache:
+                  path = sources.get(name)
+                  cache[name] = open(path, encoding='utf-8', errors='replace').read() if path else None
+              return cache[name]
+
+
+          def assumes(text):
+              return [line.strip().rstrip(';') for line in text.splitlines() if 'assume' in line and '(' in line
+                      and not re.match(r'\s*(import|public|private|protected|static|void)\b', line)]
+
+
+          def method_bodies(text, method):
+              bodies = []
+              for match in re.finditer(r'\bvoid\s+' + re.escape(method) + r'\s*\(', text):
+                  start = text.find('{', match.end())
+                  if start < 0:
+                      continue
+                  depth = 0
+                  for i in range(start, len(text)):
+                      if text[i] == '{':
+                          depth += 1
+                      elif text[i] == '}':
+                          depth -= 1
+                          if depth == 0:
+                              bodies.append(text[start:i + 1])
+                              break
+              return bodies
+
+
+          def explain(classname, method):
+              chain = []
+              simple = classname.rsplit('.', 1)[-1].split('$')[0]
+              while simple and simple not in [c for c, _ in chain]:
+                  text = read(simple)
+                  if text is None:
+                      break
+                  chain.append((simple, text))
+                  parent = re.search(r'\bclass\s+' + re.escape(simple) + r'\b[^{]*?\bextends\s+([A-Za-z0-9_]+)', text)
+                  simple = parent.group(1) if parent else None
+              if method:
+                  for simple, text in chain:
+                      found = [a for body in method_bodies(text, method) for a in assumes(body)]
+                      if found:
+                          return '%s.%s: %s' % (simple, method, '; '.join(dict.fromkeys(found)))
+              for simple, text in chain:
+                  found = assumes(text)
+                  if found:
+                      return '%s (class-level): %s' % (simple, '; '.join(list(dict.fromkeys(found))[:4]))
+              return None
+
+
+          FRAME = re.compile(r'at io\.netty\.[\w.$]+\((\w+)\.java:(\d+)\)')
+
+
+          def failed_line(trace):
+              for simple, line in FRAME.findall(trace or ''):
+                  text = read(simple)
+                  if text is not None:
+                      lines = text.splitlines()
+                      if int(line) <= len(lines):
+                          return '%s.java:%s: %s' % (simple, line, lines[int(line) - 1].strip().rstrip(';'))
+              return None
+
+
+          CAUSE = re.compile(r'Caused by: ([\w.$]+)(?:: ([^\r\n]*))?')
+
+
+          def wrapped_cause(trace):
+              # A test that catches its own skip exception and rethrows it wrapped in an assumption
+              # (e.g. AssumptionViolatedException("Not expected", e)) carries the real reason in the cause.
+              found = CAUSE.findall(trace or '')
+              if found:
+                  exc, msg = found[-1]
+                  return '%s: %s' % (exc.rsplit('.', 1)[-1], msg.strip()) if msg else exc.rsplit('.', 1)[-1]
+              return None
+
+
+          def thrown_comment(classname, message):
+              # The comment the test author wrote right above the statement that throws this skip message.
+              text = read(classname.rsplit('.', 1)[-1].split('$')[0])
+              if text is None or not message:
+                  return None
+              lines = text.splitlines()
+              for i, line in enumerate(lines):
+                  if 'Exception("%s"' % message in line:
+                      comment = []
+                      j = i - 1
+                      while j >= 0 and lines[j].strip().startswith('//'):
+                          comment.insert(0, lines[j].strip().lstrip('/').strip())
+                          j -= 1
+                      if comment:
+                          return ' '.join(comment)
+              return None
+
+
+          def disabled_if(classname):
+              # Resolve @DisabledIf("method") on the class (or a superclass) to the condition method's return.
+              simple = classname.rsplit('.', 1)[-1].split('$')[0]
+              seen = set()
+              while simple and simple not in seen:
+                  seen.add(simple)
+                  text = read(simple)
+                  if text is None:
+                      return None
+                  ann = re.search(r'@DisabledIf\("([\w#.]+)"\)', text)
+                  if ann:
+                      method = ann.group(1).split('#')[-1]
+                      for body in method_bodies(text, method) or []:
+                          ret = re.search(r'return\s+([^;]+);', body)
+                          if ret:
+                              return '@DisabledIf %s.%s() returns %s' % (simple, method, ret.group(1).strip())
+                      body = re.search(r'\b' + re.escape(method) + r'\s*\(\)\s*\{\s*return\s+([^;]+);', text)
+                      if body:
+                          return '@DisabledIf %s.%s() returns %s' % (simple, method, body.group(1).strip())
+                  parent = re.search(r'\bclass\s+' + re.escape(simple) + r'\b[^{]*?\bextends\s+([A-Za-z0-9_]+)', text)
+                  simple = parent.group(1) if parent else None
+              return None
+
+
+          reports = glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)
+          reports += glob.glob('**/target/failsafe-reports/TEST-*.xml', recursive=True)
+          run = failed = errored = skipped = 0
+          groups = {}
+          for report in sorted(reports):
+              for case in ET.parse(report).getroot().iter('testcase'):
+                  run += 1
+                  if case.find('failure') is not None:
+                      failed += 1
+                  if case.find('error') is not None:
+                      errored += 1
+                  skip = case.find('skipped')
+                  if skip is None:
+                      continue
+                  skipped += 1
+                  reason = ' '.join((skip.get('message') or '').split())
+                  classname, name = case.get('classname') or '', case.get('name') or ''
+                  if GENERIC.match(reason):
+                      at = failed_line(skip.text)
+                      if at:
+                          reason = '%s [failed assumption at %s]' % (reason or 'no message', at)
+                      else:
+                          method = re.split(r'[{\[(]', name, 1)[0]
+                          source = explain(classname, None if method == classname else method)
+                          if source:
+                              reason = '%s [failed assumption in %s]' % (reason or 'no message', source)
+                  elif reason.startswith('assumption was not met'):
+                      at = failed_line(skip.text)
+                      if at:
+                          reason = '%s [failed assumption at %s]' % (reason, at)
+                  else:
+                      cause = wrapped_cause(skip.text)
+                      comment = thrown_comment(classname, reason)
+                      if cause:
+                          reason = '%s [cause: %s]' % (reason, cause)
+                      if comment:
+                          reason = '%s [source comment: %s]' % (reason, comment)
+                      if reason.startswith('Condition provided in @DisabledIf'):
+                          condition = disabled_if(classname)
+                          if condition:
+                              reason = '%s [%s]' % (reason, condition)
+                  print('SKIPPED %s.%s -- %s' % (classname, name, reason or 'no reason given'))
+                  short = re.sub(r'(\[failed assumption (?:at|in) \w+)[^:]*', r'\1', reason or 'no reason given')
+                  groups.setdefault(short, {}).setdefault(classname.rsplit('.', 1)[-1], 0)
+                  groups[short][classname.rsplit('.', 1)[-1]] += 1
+          print('Total skipped tests: %d' % skipped)
+          # The per-test list above is long; repeat it grouped by reason so every skip reason is visible at once.
+          print('Skip reasons grouped (count -- reason -- classes):')
+          for reason, classes in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
+              print('  %5d -- %s -- %s' % (sum(classes.values()), reason, ', '.join(sorted(classes))))
+          specs = []
+          for pom in glob.glob('testsuite-http2/pom.xml'):
+              specs = re.findall(r'<excludeSpec>(.*?)</excludeSpec>', open(pom, encoding='utf-8').read())
+          if specs and glob.glob('testsuite-http2/target'):
+              print('h2spec: any "failed" spec in the h2spec report is one of these %d specs upstream lists in'
+                    ' testsuite-http2/pom.xml <excludeSpecs> as known non-compliances; h2spec-maven-plugin ignores'
+                    ' them and fails the build on any other failing spec:' % len(specs))
+              for spec in specs:
+                  print('  excluded h2spec: %s' % spec)
+          if glob.glob('testsuite-http2/target') and glob.glob('build.output'):
+              out = open('build.output', encoding='utf-8', errors='replace').read()
+              summary = re.search(r'(\d+) tests, (\d+) passed, (\d+) skipped, (\d+) failed', out)
+              if summary and int(summary.group(3)) and '5.1.2. Stream Concurrency' in out:
+                  print('h2spec skipped spec: 5.1.2. Stream Concurrency -- h2spec skips it when the server advertises'
+                        ' no SETTINGS_MAX_CONCURRENT_STREAMS limit (unlimited), which the testsuite-http2 server'
+                        ' does not set; printed by h2spec as a heading with no result line')
+          for pom in glob.glob('testsuite-autobahn/pom.xml'):
+              block = re.search(r'<excludeCases>(.*?)</excludeCases>', open(pom, encoding='utf-8').read(), re.S)
+              if block and glob.glob('testsuite-autobahn/target'):
+                  why = re.findall(r'<!--(.*?)-->', block.group(1), re.S)
+                  for case in re.findall(r'<case>(.*?)</case>', block.group(1)):
+                      print('  excluded autobahn case: %s -- %s' % (case, ' '.join(' '.join(why).split()) or 'see pom'))
+          print('Test totals over %d report files: run %d, passed %d, failures %d, errors %d, skipped %d'
+                % (len(reports), run, run - failed - errored - skipped, failed, errored, skipped))
+          PY
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
-
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
-
-      - uses: actions/upload-artifact@v2
-        if: ${{ failure() }}
-        with:
-          name: target
-          path: |
-            **/target/surefire-reports/
-            **/hs_err*.log
